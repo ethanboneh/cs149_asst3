@@ -318,7 +318,7 @@ __global__ void kernelAdvanceSnowflake() {
 // pixel from the circle.  Update of the image is done in this
 // function.  Called by kernelRenderCircles()
 __device__ __inline__ void
-shadePixel(int circleIndex, float2 pixelCenter, float3 p, float4* imagePtr) {
+oldShadePixel(int circleIndex, float2 pixelCenter, float3 p, float4* imagePtr) {
 
     float diffX = p.x - pixelCenter.x;
     float diffY = p.y - pixelCenter.y;
@@ -379,6 +379,98 @@ shadePixel(int circleIndex, float2 pixelCenter, float3 p, float4* imagePtr) {
     // END SHOULD-BE-ATOMIC REGION
 }
 
+__device__ __inline__ void
+shadePixel(float2 pixelCenter, float4* imagePtr) {
+
+    for (int circleIdx = 0; circleIdx < cuConstRendererParams.numCircles; circleIdx++) {
+        float3 p = *(float3*)(&cuConstRendererParams.position[circleIdx * 3]);
+        float rad = cuConstRendererParams.radius[circleIdx];
+
+        float diffX = p.x - pixelCenter.x;
+        float diffY = p.y - pixelCenter.y;
+        float pixelDist = diffX * diffX + diffY * diffY;
+
+        float maxDist = rad * rad;
+
+        // circle does not contribute to the image
+        if (pixelDist > maxDist) {
+            continue;
+        }
+
+        float3 rgb;
+        float alpha;
+
+        // there is a non-zero contribution.  Now compute the shading value
+
+        // suggestion: This conditional is in the inner loop.  Although it
+        // will evaluate the same for all threads, there is overhead in
+        // setting up the lane masks etc to implement the conditional.  It
+        // would be wise to perform this logic outside of the loop next in
+        // kernelRenderCircles.  (If feeling good about yourself, you
+        // could use some specialized template magic).
+        if (cuConstRendererParams.sceneName == SNOWFLAKES || cuConstRendererParams.sceneName == SNOWFLAKES_SINGLE_FRAME) {
+
+            const float kCircleMaxAlpha = .5f;
+            const float falloffScale = 4.f;
+
+            float normPixelDist = sqrt(pixelDist) / rad;
+            rgb = lookupColor(normPixelDist);
+
+            float maxAlpha = .6f + .4f * (1.f-p.z);
+            maxAlpha = kCircleMaxAlpha * fmaxf(fminf(maxAlpha, 1.f), 0.f); // kCircleMaxAlpha * clamped value
+            alpha = maxAlpha * exp(-1.f * falloffScale * normPixelDist * normPixelDist);
+
+        } else {
+            // simple: each circle has an assigned color
+            int index3 = 3 * circleIdx;
+            rgb = *(float3*)&(cuConstRendererParams.color[index3]);
+            alpha = .5f;
+        }
+
+        float oneMinusAlpha = 1.f - alpha;
+
+        // BEGIN SHOULD-BE-ATOMIC REGION
+        // global memory read
+
+        float4 existingColor = *imagePtr;
+        float4 newColor;
+        newColor.x = alpha * rgb.x + oneMinusAlpha * existingColor.x;
+        newColor.y = alpha * rgb.y + oneMinusAlpha * existingColor.y;
+        newColor.z = alpha * rgb.z + oneMinusAlpha * existingColor.z;
+        newColor.w = alpha + existingColor.w;
+
+        // global memory write
+        *imagePtr = newColor;
+
+    }
+}
+
+// kernelRenderPixels -- (CUDA device code)
+//
+// Each thread renders a pixel. 
+__global__ void kernelRenderPixel() {
+    // get indices for the point being rendered. Each point represents a pixel within a tile. 
+    int x_index = blockIdx.x * blockDim.x + threadIdx.x;
+    int y_index = blockIdx.y * blockDim.y + threadIdx.y;
+
+    short imageWidth = cuConstRendererParams.imageWidth;
+    short imageHeight = cuConstRendererParams.imageHeight;
+    if (x_index >= imageWidth || y_index >= imageHeight)
+        return;
+
+    float invWidth = 1.f / imageWidth;
+    float invHeight = 1.f / imageHeight;
+    
+    // get pointer to the pixel being rendered.
+    float4* imgPtr = (float4*)(&cuConstRendererParams.imageData[4 * (y_index * imageWidth + x_index)]);
+    
+    // normalization because the circles are stored as normals?
+    float2 pixelCenterNorm = make_float2(invWidth * (static_cast<float>(x_index) + 0.5f),
+                                         invHeight * (static_cast<float>(y_index) + 0.5f));
+    shadePixel(pixelCenterNorm, imgPtr);
+}
+
+
 // kernelRenderCircles -- (CUDA device code)
 //
 // Each thread renders a circle.  Since there is no protection to
@@ -421,7 +513,7 @@ __global__ void kernelRenderCircles() {
         for (int pixelX=screenMinX; pixelX<screenMaxX; pixelX++) {
             float2 pixelCenterNorm = make_float2(invWidth * (static_cast<float>(pixelX) + 0.5f),
                                                  invHeight * (static_cast<float>(pixelY) + 0.5f));
-            shadePixel(index, pixelCenterNorm, p, imgPtr);
+            oldShadePixel(index, pixelCenterNorm, p, imgPtr);
             imgPtr++;
         }
     }
@@ -637,9 +729,13 @@ void
 CudaRenderer::render() {
 
     // 256 threads per block is a healthy number
-    dim3 blockDim(256, 1);
-    dim3 gridDim((numCircles + blockDim.x - 1) / blockDim.x);
+    // dim3 blockDim(256, 1);
+    // dim3 gridDim((numCircles + blockDim.x - 1) / blockDim.x);
 
-    kernelRenderCircles<<<gridDim, blockDim>>>();
+    dim3 blockDim(32, 32); // 1024 threads in all
+    dim3 gridDim(image->width / 32 + 1, image->height / 32 + 1); // divide into 32x32 rectangles
+    kernelRenderPixel<<<gridDim, blockDim>>>(); // render pixels
+
+    // kernelRenderCircles<<<gridDim, blockDim>>>();
     cudaDeviceSynchronize();
 }

@@ -38,8 +38,7 @@ class CudaRenderer : public CircleRenderer {
 
   void render();
 
-  void shadePixel(int circleIndex, float pixelCenterX, float pixelCenterY,
-                  float px, float py, float pz, float* pixelData);
+  void shadePixel(float2 pixelCenter, float4* imagePtr);
 };
 
 #endif
